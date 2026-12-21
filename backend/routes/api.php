@@ -6,26 +6,58 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Carbon\Carbon;
 
-// 1. Get Products by Country/Currency
-Route::get('/products', function (Request $request) {
-    $currency = strtolower($request->query('currency', 'usd'));
-    $priceCol = "price_{$currency}";
+// 1. Homepage / Storefront Data (Menus + Banners + Categories + Products with Exchange Rate)
+Route::get('/storefront', function (Request $request) {
+    $currency = strtoupper($request->query('currency', 'USD'));
+    $exchange = DB::table('exchange_rates')->where('currency_code', $currency)->first();
+    $rate = $exchange ? (float) $exchange->rate_from_usd : 1.0;
+    $symbol = $exchange ? $exchange->symbol : '$';
 
     $products = DB::table('products')
         ->join('categories', 'products.category_id', '=', 'categories.id')
-        ->select(
-            'products.id', 'products.name_en', 'products.description_en',
-            'products.agent_name', 'products.image', 'products.slug',
-            'categories.name_en as category',
-            DB::raw("products.{$priceCol} as price")
-        )
+        ->select('products.*', 'categories.name_en as category_name', 'categories.slug as category_slug')
         ->where('products.is_active', true)
-        ->get();
+        ->get()
+        ->map(function ($p) use ($rate, $currency, $symbol) {
+            $p->price = $currency === 'JPY' ? round($p->price_usd * $rate) : round($p->price_usd * $rate, 2);
+            $p->symbol = $symbol;
+            return $p;
+        });
 
-    return response()->json($products);
+    return response()->json([
+        'menus' => DB::table('menus')->where('is_active', true)->orderBy('sort_order')->get(),
+        'banners' => DB::table('banners')->where('is_active', true)->get(),
+        'categories' => DB::table('categories')->get(),
+        'products' => $products,
+        'currency' => $currency,
+        'symbol' => $symbol,
+    ]);
 });
 
-// 2. Calculate Dynamic Shipping (Zipcode + Delivery Date: Sat/Sun check)
+// 2. Single Product Detail
+Route::get('/product/{slug}', function (Request $request, $slug) {
+    $currency = strtoupper($request->query('currency', 'USD'));
+    $exchange = DB::table('exchange_rates')->where('currency_code', $currency)->first();
+    $rate = $exchange ? (float) $exchange->rate_from_usd : 1.0;
+    $symbol = $exchange ? $exchange->symbol : '$';
+
+    $product = DB::table('products')
+        ->join('categories', 'products.category_id', '=', 'categories.id')
+        ->select('products.*', 'categories.name_en as category_name')
+        ->where('products.slug', $slug)
+        ->first();
+
+    if (!$product) {
+        return response()->json(['error' => 'Not found'], 404);
+    }
+
+    $product->price = $currency === 'JPY' ? round($product->price_usd * $rate) : round($product->price_usd * $rate, 2);
+    $product->symbol = $symbol;
+
+    return response()->json($product);
+});
+
+// 3. Calculate Dynamic Shipping (Zipcode + Delivery Date: Sat/Sun check)
 Route::post('/calculate-shipping', function (Request $request) {
     $request->validate([
         'country_code' => 'required|string|size:2',
@@ -41,7 +73,7 @@ Route::post('/calculate-shipping', function (Request $request) {
         ->first();
 
     if (!$rule) {
-        return response()->json(['shipping_fee' => 15.00, 'day_type' => 'Standard']);
+        return response()->json(['shipping_fee' => 15.00, 'day_type' => 'Standard Delivery']);
     }
 
     if ($date->isSunday()) {
@@ -59,11 +91,11 @@ Route::post('/calculate-shipping', function (Request $request) {
         'available' => true,
         'shipping_fee' => (float) $fee,
         'day_type' => $dayType,
-        'zipcode' => $request->zipcode
+        'zipcode' => $request->zipcode,
     ]);
 });
 
-// 3. Magic Link Login Request (Demo returns link directly; Production sends Email)
+// 4. Magic Link Login Request (Demo mode)
 Route::post('/auth/magic-link', function (Request $request) {
     $request->validate(['email' => 'required|email']);
     $token = Str::random(40);
@@ -77,12 +109,12 @@ Route::post('/auth/magic-link', function (Request $request) {
 
     return response()->json([
         'message' => 'Magic link generated!',
-        'demo_token' => $token, // টেস্টিংয়ের জন্য সরাসরি টোকেন দেওয়া হচ্ছে
-        'email' => $request->email
+        'demo_token' => $token,
+        'email' => $request->email,
     ]);
 });
 
-// 4. Checkout (Multiple Shipping Addresses - Same Country Validation)
+// 5. Checkout (Multiple Shipping Addresses - Same Country Validation)
 Route::post('/checkout', function (Request $request) {
     $data = $request->validate([
         'email' => 'required|email',
@@ -90,10 +122,9 @@ Route::post('/checkout', function (Request $request) {
         'currency' => 'required|string|size:3',
         'billing_address' => 'required|array',
         'shipments' => 'required|array|min:1',
-        'payment_method' => 'required|string'
+        'payment_method' => 'required|string',
     ]);
 
-    // Check every shipping address matches the store country
     foreach ($data['shipments'] as $ship) {
         if (strtoupper($ship['country_code']) !== strtoupper($data['country_code'])) {
             return response()->json(['error' => 'All shipping addresses must be within ' . $data['country_code']], 422);
@@ -114,7 +145,7 @@ Route::post('/checkout', function (Request $request) {
         'shipping_total' => $shippingTotal,
         'grand_total' => $subtotal + $shippingTotal,
         'payment_method' => $data['payment_method'],
-        'payment_status' => 'paid', // Test mode
+        'payment_status' => 'paid',
         'created_at' => now(),
     ]);
 
@@ -139,6 +170,6 @@ Route::post('/checkout', function (Request $request) {
     return response()->json([
         'success' => true,
         'order_number' => $orderNo,
-        'grand_total' => $subtotal + $shippingTotal
+        'grand_total' => $subtotal + $shippingTotal,
     ]);
 });
